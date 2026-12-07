@@ -5,6 +5,7 @@ from docxtpl import DocxTemplate
 from docx import Document
 from docx.shared import Pt
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml.ns import qn
 from copy import deepcopy
 from num2words import num2words
 import zipfile
@@ -240,7 +241,18 @@ def get_vat_note(vat_mode, vat_rate, total_with_vat, executor_type=""):
     return f"в том числе НДС {fmt_money(vat_amount)} ({money_to_words(vat_amount)}) руб."
 
 
+def _clear_numbering(cell):
+    """Удаляет автонумерацию списка Word из всех параграфов ячейки."""
+    for p in cell.paragraphs:
+        pPr = p._p.find(qn('w:pPr'))
+        if pPr is not None:
+            numPr = pPr.find(qn('w:numPr'))
+            if numPr is not None:
+                pPr.remove(numPr)
+
+
 def set_cell(cell, text):
+    _clear_numbering(cell)
     cell.text = ""
     p = cell.paragraphs[0]
     run = p.add_run(str(text))
@@ -260,6 +272,7 @@ def remove_row(table, row_idx):
 
 
 def replace_vat_in_header(table, vat_mode):
+    """Заменяет 'без НДС' на 'с НДС' в шапке таблицы, если VATMode = 'с НДС'."""
     if vat_mode != "с НДС":
         return
     for row in table.rows:
@@ -273,10 +286,30 @@ def replace_vat_in_header(table, vat_mode):
 
 
 def center_table(table):
+    """Выравнивает все ячейки таблицы по центру."""
     for row in table.rows:
         for cell in row.cells:
             for p in cell.paragraphs:
                 p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+
+def fill_table(table, base_idx, data_rows, columns_map):
+    """Заполняет таблицу данными с явной нумерацией в первом столбце.
+
+    base_idx  — индекс строки шаблона, куда пишется первая запись;
+    data_rows — список dict'ов с данными;
+    columns_map — список (индекс_столбца, ключ_в_dict) для записи.
+    """
+    last_idx = base_idx
+    for i, row in enumerate(data_rows, start=1):
+        if i == 1:
+            tr = table.rows[base_idx]
+        else:
+            tr = clone_row_after(table, last_idx)
+            last_idx += 1
+        set_cell(tr.cells[0], i)  # явный номер
+        for col_idx, key in columns_map:
+            set_cell(tr.cells[col_idx], row[key])
 
 
 # --- Основная логика ---
@@ -354,13 +387,13 @@ if xls_file:
 
                     serv_total = 0.0
                     serv_data = []
-                    for idx, r in enumerate(org_serv, start=1):
+                    for r in org_serv:
                         cnt = int(r["CarsCount"] or 0)
                         price = float(r["PricePerCar"] or 0)
                         total = cnt * price
                         serv_total += total
                         serv_data.append({
-                            "n": idx, "cars_count": cnt,
+                            "cars_count": cnt,
                             "period_from": fmt_date(r["PeriodFrom"]),
                             "period_to": fmt_date(r["PeriodTo"]),
                             "price_per_car": fmt_money(price),
@@ -370,8 +403,6 @@ if xls_file:
                     report_month = month_year_ru(fmt_date(partner["ReportPeriodFrom"]))
                     cars_total = 0.0
                     cars_data = []
-                    
-                    # Собираем данные машин
                     for r in org_cars:
                         reward = float(r["RewardAmount"] or 0)
                         cars_total += reward
@@ -381,10 +412,6 @@ if xls_file:
                             "trips_count": int(r["TripsCount"] or 0),
                             "reward_amount": fmt_money(reward),
                         })
-                    
-                    # ГАРАНТИРОВАННАЯ ПЕРЕНУМЕРАЦИЯ: 1, 2, 3, 4...
-                    for i, row in enumerate(cars_data, start=1):
-                        row["n"] = i
 
                     vat_mode = normalize_vat_mode(partner["VATMode"])
                     vat_note_serv = get_vat_note(vat_mode, partner["VATRate"], serv_total, executor_type)
@@ -413,53 +440,40 @@ if xls_file:
 
                     d = Document("_temp.docx")
 
-                    # --- Таблица 1 ---
+                    # --- Таблица 1 (услуги) ---
                     t1 = d.tables[0]
                     replace_vat_in_header(t1, vat_mode)
                     remove_row(t1, 3)
-                    
-                    if serv_data:
-                        first = serv_data[0]
-                        set_cell(t1.rows[2].cells[0], first["n"])
-                        set_cell(t1.rows[2].cells[1], first["cars_count"])
-                        set_cell(t1.rows[2].cells[2], first["period_from"])
-                        set_cell(t1.rows[2].cells[3], first["period_to"])
-                        set_cell(t1.rows[2].cells[4], first["price_per_car"])
-                        set_cell(t1.rows[2].cells[5], first["total_cost"])
-                        
-                        for row in serv_data[1:]:
-                            new_row = clone_row_after(t1, 2)
-                            set_cell(new_row.cells[0], row["n"])
-                            set_cell(new_row.cells[1], row["cars_count"])
-                            set_cell(new_row.cells[2], row["period_from"])
-                            set_cell(new_row.cells[3], row["period_to"])
-                            set_cell(new_row.cells[4], row["price_per_car"])
-                            set_cell(new_row.cells[5], row["total_cost"])
-                    
+                    fill_table(
+                        t1,
+                        base_idx=2,
+                        data_rows=serv_data,
+                        columns_map=[
+                            (1, "cars_count"),
+                            (2, "period_from"),
+                            (3, "period_to"),
+                            (4, "price_per_car"),
+                            (5, "total_cost"),
+                        ],
+                    )
                     set_cell(t1.rows[-1].cells[5], fmt_money(serv_total))
                     center_table(t1)
 
-                    # --- Таблица 2 ---
+                    # --- Таблица 2 (вознаграждения) ---
                     t2 = d.tables[1]
                     replace_vat_in_header(t2, vat_mode)
                     remove_row(t2, 2)
-                    
-                    if cars_data:
-                        first = cars_data[0]
-                        set_cell(t2.rows[1].cells[0], first["n"])               # ← № п/п = 1
-                        set_cell(t2.rows[1].cells[1], first["car_reg_number"])  # ← регномер
-                        set_cell(t2.rows[1].cells[2], first["report_period"])
-                        set_cell(t2.rows[1].cells[3], first["trips_count"])
-                        set_cell(t2.rows[1].cells[4], first["reward_amount"])
-                        
-                        for row in cars_data[1:]:
-                            new_row = clone_row_after(t2, 1)
-                            set_cell(new_row.cells[0], row["n"])               # ← 2, 3, 4...
-                            set_cell(new_row.cells[1], row["car_reg_number"])
-                            set_cell(new_row.cells[2], row["report_period"])
-                            set_cell(new_row.cells[3], row["trips_count"])
-                            set_cell(new_row.cells[4], row["reward_amount"])
-                    
+                    fill_table(
+                        t2,
+                        base_idx=1,
+                        data_rows=cars_data,
+                        columns_map=[
+                            (1, "car_reg_number"),
+                            (2, "report_period"),
+                            (3, "trips_count"),
+                            (4, "reward_amount"),
+                        ],
+                    )
                     set_cell(t2.rows[-1].cells[4], fmt_money(cars_total))
                     center_table(t2)
 
